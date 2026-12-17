@@ -141,7 +141,7 @@ mod tests {
     fn parses_details_from_the_current_cargo_phrasing() {
         let lines = vec![
             "   0.006s  INFO prepare_target{package_id=leaf v0.1.0 (/w/leaf)}: cargo::core::compiler::fingerprint: fingerprint dirty for leaf v0.1.0 (/w/leaf)/Check { test: false }/TargetInner { .. }".to_string(),
-            "   0.006s  INFO prepare_target{package_id=leaf v0.1.0 (/w/leaf)}: cargo::core::compiler::fingerprint:     dirty: FsStatusOutdated(StaleItem(ChangedFile { stale: \"/w/leaf/src/lib.rs\" }))".to_string(),
+            r#"   0.006s  INFO prepare_target{package_id=leaf v0.1.0 (/w/leaf)}: cargo::core::compiler::fingerprint:     dirty: FsStatusOutdated(StaleItem(ChangedFile { stale: "/w/leaf/src/lib.rs" }))"#.to_string(),
         ];
 
         let details = parse_details(&lines);
@@ -150,7 +150,7 @@ mod tests {
         assert_eq!(leaf.len(), 1);
         assert_eq!(
             leaf[0],
-            "FsStatusOutdated(StaleItem(ChangedFile { stale: \"/w/leaf/src/lib.rs\" }))"
+            r#"FsStatusOutdated(StaleItem(ChangedFile { stale: "/w/leaf/src/lib.rs" }))"#
                 .to_string()
         );
     }
@@ -165,7 +165,7 @@ mod tests {
             "TRACE cargo::core::compiler::fingerprint: err: really changed".to_string(),
             "TRACE cargo::core::compiler::fingerprint: fingerprint at: /w/target/.fingerprint/b"
                 .to_string(),
-            "TRACE cargo::core::compiler::fingerprint: stale: changed \"/w/b/src/lib.rs\""
+            r#"TRACE cargo::core::compiler::fingerprint: stale: changed "/w/b/src/lib.rs""#
                 .to_string(),
         ];
 

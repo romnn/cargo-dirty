@@ -1,9 +1,23 @@
-# cargo-dirty
+<h1 align="center">cargo-dirty</h1>
 
-[<img alt="build status" src="https://img.shields.io/github/actions/workflow/status/romnn/cargo-dirty/build.yaml?label=build">](https://github.com/romnn/cargo-dirty/actions/workflows/build.yaml)
-[<img alt="test status" src="https://img.shields.io/github/actions/workflow/status/romnn/cargo-dirty/test.yaml?label=test">](https://github.com/romnn/cargo-dirty/actions/workflows/test.yaml)
-[![dependency status](https://deps.rs/repo/github/romnn/cargo-dirty/status.svg)](https://deps.rs/repo/github/romnn/cargo-dirty)
-[<img alt="crates.io" src="https://img.shields.io/crates/v/cargo-dirty">](https://crates.io/crates/cargo-dirty)
+<p align="center">
+    <a href="https://github.com/romnn/cargo-dirty/actions/workflows/build.yaml"
+        ><img
+            alt="build status"
+            src="https://img.shields.io/github/actions/workflow/status/romnn/cargo-dirty/build.yaml?branch=main&label=build"
+    /></a>
+    <a href="https://github.com/romnn/cargo-dirty/actions/workflows/test.yaml"
+        ><img
+            alt="test status"
+            src="https://img.shields.io/github/actions/workflow/status/romnn/cargo-dirty/test.yaml?branch=main&label=test"
+    /></a>
+    <a href="https://deps.rs/repo/github/romnn/cargo-dirty"
+        ><img alt="dependency status" src="https://deps.rs/repo/github/romnn/cargo-dirty/status.svg"
+    /></a>
+    <a href="https://crates.io/crates/cargo-dirty"
+        ><img alt="crates.io" src="https://img.shields.io/crates/v/cargo-dirty"
+    /></a>
+</p>
 
 A `cargo` subcommand that runs a user-provided Cargo command and prints a *minimal* summary of what was recompiled.
 
@@ -14,16 +28,14 @@ By default it does **not** forward Cargo's own output (no `Fresh ...` spam, no b
 
 ## Install
 
-With Cargo:
+Pick one:
 
 ```bash
-cargo install --locked cargo-dirty
-```
-
-With Homebrew:
-
-```bash
+# With Homebrew
 brew install --cask romnn/tap/cargo-dirty
+
+# From source, which compiles it and takes a few minutes
+cargo install --locked cargo-dirty
 ```
 
 Prebuilt archives are also available from
@@ -32,7 +44,7 @@ Prebuilt archives are also available from
 From a local checkout:
 
 ```bash
-cargo install --locked --path .
+cargo install --locked --path crates/cargo-dirty
 ```
 
 ## Usage

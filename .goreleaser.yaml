@@ -15,12 +15,7 @@ builds:
       - aarch64-apple-darwin
       - x86_64-pc-windows-gnu
       - aarch64-pc-windows-gnullvm
-    dir: ./
-    flags:
-      - "--release"
-      - "--package=cargo-dirty"
-      - "--bin=cargo-dirty"
-      - "--target-dir=./target"
+    flags: ["--release", "--package=cargo-dirty"]
 
 archives:
   - id: *bin
@@ -46,6 +41,16 @@ homebrew_casks:
     description: "Cargo subcommand that reports only what was recompiled."
     custom_block: |
       os macos: "darwin", linux: "linux"
+
+      postflight_steps do
+        on_macos do
+          if_path_exists "/usr/bin/xattr" do
+            run "/usr/bin/xattr",
+                args:         ["-dr", "com.apple.quarantine", "{{ `{{staged_path}}` }}/cargo-dirty"],
+                must_succeed: false
+          end
+        end
+      end
     directory: Casks
     commit_author:
       name: romnn
@@ -57,12 +62,6 @@ homebrew_casks:
       token: "{{ .Env.TAP_GITHUB_TOKEN }}"
       pull_request:
         enabled: false
-    hooks:
-      post:
-        install: |
-          if OS.mac? && File.exist?("/usr/bin/xattr")
-            system_command "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "#{staged_path}/cargo-dirty"]
-          end
 
 release:
   draft: false
