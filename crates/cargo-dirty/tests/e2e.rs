@@ -8,6 +8,7 @@ use std::path::Path;
 use std::process::{Command, Output};
 
 use anyhow::Context;
+use indoc::indoc;
 
 fn bin() -> &'static str {
     env!("CARGO_BIN_EXE_cargo-dirty")
@@ -23,26 +24,50 @@ fn fixture_workspace(dir: &Path) -> anyhow::Result<()> {
     // contain the system temp directory.
     std::fs::write(
         dir.join("Cargo.toml"),
-        "[workspace]\nmembers = [\"leaf\", \"root\"]\nresolver = \"2\"\n",
+        indoc! {r#"
+            [workspace]
+            members = ["leaf", "root"]
+            resolver = "2"
+        "#},
     )?;
 
     std::fs::write(
         dir.join("leaf").join("Cargo.toml"),
-        "[package]\nname = \"leaf\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        indoc! {r#"
+            [package]
+            name = "leaf"
+            version = "0.1.0"
+            edition = "2021"
+        "#},
     )?;
     std::fs::write(
         dir.join("leaf").join("src").join("lib.rs"),
-        "pub fn leaf() -> u32 {\n    1\n}\n",
+        indoc! {"
+            pub fn leaf() -> u32 {
+                1
+            }
+        "},
     )?;
 
     std::fs::write(
         dir.join("root").join("Cargo.toml"),
-        "[package]\nname = \"root\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
-         [dependencies]\nleaf = { path = \"../leaf\" }\n",
+        indoc! {r#"
+            [package]
+            name = "root"
+            version = "0.1.0"
+            edition = "2021"
+
+            [dependencies]
+            leaf = { path = "../leaf" }
+        "#},
     )?;
     std::fs::write(
         dir.join("root").join("src").join("lib.rs"),
-        "pub fn root() -> u32 {\n    leaf::leaf() + 1\n}\n",
+        indoc! {"
+            pub fn root() -> u32 {
+                leaf::leaf() + 1
+            }
+        "},
     )?;
 
     Ok(())
@@ -55,18 +80,29 @@ fn add_bin_crate(dir: &Path) -> anyhow::Result<()> {
 
     std::fs::write(
         dir.join("Cargo.toml"),
-        "[workspace]\nmembers = [\"leaf\", \"root\", \"printer\"]\nresolver = \"2\"\n",
+        indoc! {r#"
+            [workspace]
+            members = ["leaf", "root", "printer"]
+            resolver = "2"
+        "#},
     )?;
     std::fs::write(
         dir.join("printer").join("Cargo.toml"),
-        "[package]\nname = \"printer\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+        indoc! {r#"
+            [package]
+            name = "printer"
+            version = "0.1.0"
+            edition = "2021"
+        "#},
     )?;
     std::fs::write(
         dir.join("printer").join("src").join("main.rs"),
-        "fn main() {\n    \
-         let args: Vec<String> = std::env::args().skip(1).collect();\n    \
-         println!(\"ARGS: {}\", args.join(\" \"));\n\
-         }\n",
+        indoc! {r#"
+            fn main() {
+                let args: Vec<String> = std::env::args().skip(1).collect();
+                println!("ARGS: {}", args.join(" "));
+            }
+        "#},
     )?;
 
     Ok(())
@@ -80,12 +116,22 @@ fn fixture_color_reader(dir: &Path) -> anyhow::Result<()> {
     // The `[workspace]` table keeps cargo from walking up out of the system temp directory.
     std::fs::write(
         dir.join("Cargo.toml"),
-        "[package]\nname = \"color-reader\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
-         [workspace]\n",
+        indoc! {r#"
+            [package]
+            name = "color-reader"
+            version = "0.1.0"
+            edition = "2021"
+
+            [workspace]
+        "#},
     )?;
     std::fs::write(
         dir.join("src").join("lib.rs"),
-        "pub fn color() -> Option<&'static str> {\n    option_env!(\"CARGO_TERM_COLOR\")\n}\n",
+        indoc! {r#"
+            pub fn color() -> Option<&'static str> {
+                option_env!("CARGO_TERM_COLOR")
+            }
+        "#},
     )?;
 
     Ok(())
@@ -251,7 +297,15 @@ fn touching_leaf_rebuilds_both() -> anyhow::Result<()> {
     run_dirty(dir.path(), &["check"])?;
     std::fs::write(
         dir.path().join("leaf").join("src").join("lib.rs"),
-        "pub fn leaf() -> u32 {\n    1\n}\n\npub fn extra() -> u32 {\n    2\n}\n",
+        indoc! {"
+            pub fn leaf() -> u32 {
+                1
+            }
+
+            pub fn extra() -> u32 {
+                2
+            }
+        "},
     )?;
 
     let output = run_dirty(dir.path(), &["check"])?;
@@ -273,7 +327,15 @@ fn explain_names_the_culprit() -> anyhow::Result<()> {
     run_dirty(dir.path(), &["check"])?;
     std::fs::write(
         dir.path().join("leaf").join("src").join("lib.rs"),
-        "pub fn leaf() -> u32 {\n    1\n}\n\npub fn extra() -> u32 {\n    2\n}\n",
+        indoc! {"
+            pub fn leaf() -> u32 {
+                1
+            }
+
+            pub fn extra() -> u32 {
+                2
+            }
+        "},
     )?;
 
     let output = run_dirty(dir.path(), &["--explain", "check"])?;
@@ -341,10 +403,19 @@ fn test_output_is_visible() -> anyhow::Result<()> {
 
     std::fs::write(
         dir.path().join("leaf").join("src").join("lib.rs"),
-        "pub fn leaf() -> u32 {\n    1\n}\n\n\
-         #[cfg(test)]\nmod tests {\n    \
-         #[test]\n    fn ok() {\n        assert_eq!(super::leaf(), 1);\n    }\n\
-         }\n",
+        indoc! {"
+            pub fn leaf() -> u32 {
+                1
+            }
+
+            #[cfg(test)]
+            mod tests {
+                #[test]
+                fn ok() {
+                    assert_eq!(super::leaf(), 1);
+                }
+            }
+        "},
     )?;
 
     let output = run_dirty(dir.path(), &["test", "-p", "leaf"])?;

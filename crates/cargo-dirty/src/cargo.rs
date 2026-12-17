@@ -248,9 +248,9 @@ pub fn run_cargo(args: &Args) -> anyhow::Result<CargoExecution> {
         .context("failed to capture cargo stderr")?;
 
     // Each reader owns its half of the record outright: the threads touch disjoint data, so
-    // there is nothing to share and no lock to poison.
-    let tx_for_stderr = tx.clone();
-    let stderr_thread = thread::spawn(move || ingest_stderr(stderr, &tx_for_stderr));
+    // there is nothing to share and no lock to poison. The stderr reader owns the only sender,
+    // so the printer stops once that reader is done.
+    let stderr_thread = thread::spawn(move || ingest_stderr(stderr, &tx));
     let stdout_thread = thread::spawn(move || ingest_stdout(stdout));
 
     let status = child.wait().context("failed to wait for cargo")?;
@@ -260,7 +260,6 @@ pub fn run_cargo(args: &Args) -> anyhow::Result<CargoExecution> {
     // another thread unjoined.
     let stderr_result = join_worker(stderr_thread, "cargo stderr reader");
     let stdout_result = join_worker(stdout_thread, "cargo stdout reader");
-    drop(tx);
     let printer_result = join_worker(printer, "cargo progress printer");
 
     let log = stderr_result??;

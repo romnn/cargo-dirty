@@ -160,6 +160,7 @@ impl BuildLog {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use indoc::indoc;
     use pretty_assertions::assert_eq;
 
     #[test]
@@ -284,7 +285,7 @@ mod tests {
     /// A run of `cargo check -vv` on a two-crate workspace after touching the leaf crate,
     /// abridged but otherwise verbatim. `build-only` stands in for a unit cargo declares dirty
     /// without separately announcing work for it.
-    const TRANSCRIPT: &str = "\
+    const TRANSCRIPT: &str = indoc! {"
        Fresh unicode-ident v1.0.12
        Fresh serde v1.0.200
        Dirty leaf v0.1.0 (/tmp/w/leaf): the file `leaf/src/lib.rs` has changed (1785346860.4s, 8s after last build at 1785346852.3s)
@@ -300,7 +301,7 @@ warning: unused manifest key: package.foo
 warning: leaf@0.1.0: cc: warning: unknown option
 
     Finished `dev` profile [unoptimized + debuginfo] target(s) in 0.42s
-";
+"};
 
     #[test]
     fn counts_a_whole_transcript() {
@@ -399,11 +400,11 @@ warning: leaf@0.1.0: cc: warning: unknown option
 
     /// With parallel jobs a `Dirty` line can land after other crates have already been
     /// announced, which is what `LateReason` exists to disambiguate.
-    const PARALLEL_TRANSCRIPT: &str = "\
-    Checking leaf v0.1.0 (/tmp/w/leaf)
-    Checking root v0.1.0 (/tmp/w/root)
-       Dirty leaf v0.1.0 (/tmp/w/leaf): the file `leaf/src/lib.rs` has changed
-";
+    const PARALLEL_TRANSCRIPT: &str = indoc! {"
+        Checking leaf v0.1.0 (/tmp/w/leaf)
+        Checking root v0.1.0 (/tmp/w/root)
+           Dirty leaf v0.1.0 (/tmp/w/leaf): the file `leaf/src/lib.rs` has changed
+    "};
 
     #[test]
     fn attributes_a_reason_that_arrives_after_other_crates_started() {
