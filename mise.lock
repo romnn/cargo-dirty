@@ -168,23 +168,26 @@ url = "https://github.com/romnn/cargo-feature-combinations/releases/download/v0.
 url_api = "https://api.github.com/repos/romnn/cargo-feature-combinations/releases/assets/761373123"
 
 [[tools."github:romnn/cooldown"]]
-version = "0.0.14"
+version = "0.1.5"
 backend = "github:romnn/cooldown"
 
 [tools."github:romnn/cooldown"."platforms.linux-x64"]
-checksum = "sha256:d16f5b24cda4edcaa8f10b7f0314c40c5f0a36ca533eac083248fdf97e4f70d8"
-url = "https://github.com/romnn/cooldown/releases/download/v0.0.14/cooldown_0.0.14_linux_amd64.tar.gz"
-url_api = "https://api.github.com/repos/romnn/cooldown/releases/assets/496086938"
+checksum = "sha256:ccfe22c07604c03c1579c04f20cae36197f26eb5959278aec383910ab65861b6"
+checksum_source = "mise-versions"
+url = "https://github.com/romnn/cooldown/releases/download/v0.1.5/cooldown_0.1.5_linux_amd64.tar.gz"
+url_api = "https://api.github.com/repos/romnn/cooldown/releases/assets/892064878"
 
 [tools."github:romnn/cooldown"."platforms.macos-arm64"]
-checksum = "sha256:c57dce18f595aed77d81330c2611a38b43dfcdca29ae3c6b2edea6577ad37947"
-url = "https://github.com/romnn/cooldown/releases/download/v0.0.14/cooldown_0.0.14_darwin_arm64.tar.gz"
-url_api = "https://api.github.com/repos/romnn/cooldown/releases/assets/496086939"
+checksum = "sha256:86b34fc818b7cc13456954a40da287efccb6dac30bae3645eb463296bee9d338"
+checksum_source = "mise-versions"
+url = "https://github.com/romnn/cooldown/releases/download/v0.1.5/cooldown_0.1.5_darwin_arm64.tar.gz"
+url_api = "https://api.github.com/repos/romnn/cooldown/releases/assets/892064747"
 
 [tools."github:romnn/cooldown"."platforms.windows-x64"]
-checksum = "sha256:ff077f56e68468a4423d98191ce069462a1f3637752f6d09e2408a523ce75ff4"
-url = "https://github.com/romnn/cooldown/releases/download/v0.0.14/cooldown_0.0.14_windows_amd64.zip"
-url_api = "https://api.github.com/repos/romnn/cooldown/releases/assets/496086946"
+checksum = "sha256:b28621ac6e31a2d8b3fec32ca682b52e92ed7297a79245c2270775ab3ca1fabe"
+checksum_source = "mise-versions"
+url = "https://github.com/romnn/cooldown/releases/download/v0.1.5/cooldown_0.1.5_windows_amd64.zip"
+url_api = "https://api.github.com/repos/romnn/cooldown/releases/assets/892064751"
 
 [[tools."github:rust-cross/cargo-zigbuild"]]
 version = "0.25.0"
