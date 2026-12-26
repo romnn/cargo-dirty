@@ -19,9 +19,13 @@ static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 fn main() -> anyhow::Result<()> {
     let args = cli::Args::parse();
 
-    let exec = cargo::run_cargo(&args).context("failed to run cargo")?;
+    let invocation = cargo::invocation(&args)?;
+    invocation.color.write_global();
+    let exec = cargo::run_cargo(&args, &invocation.cargo_args).context("failed to run cargo")?;
 
-    if !exec.status.success() && report::print_errors(&exec.messages) == 0 {
+    // What failed after the build has said so itself.
+    let has_failed_build = !exec.status.success() && !exec.log.is_finished();
+    if has_failed_build && report::print_errors(&exec.messages) == 0 {
         report::print_raw_stderr_tail(&exec.log);
     }
 

@@ -9,7 +9,7 @@ this file is silent, those still hold.
 The workspace has one crate, `crates/cargo-dirty`, a binary.
 
 - `src/cli.rs` parses cargo-dirty's own flags and captures the cargo command verbatim.
-- `src/cargo.rs` runs that command with `-vv` and JSON diagnostics and reads both of its streams.
+- `src/cargo.rs` runs that command with `-v` and JSON diagnostics and reads both of its streams.
 - `src/parse/` is the only place that interprets a line of cargo's stderr.
 - `src/build_log.rs` records one run, `src/explain.rs` infers the rebuild cascade, and
   `src/report.rs` prints everything the tool shows.

@@ -7,7 +7,11 @@
 //! | head` after `head` exits) is worthless, but finishing the run and mirroring cargo's exit
 //! code still matters — and a panicking print in a reader thread would drop cargo's pipe and
 //! kill the user's build.
+//!
+//! Colors are always written, and the streams of [`anstream`] take them out again unless the user
+//! or the terminal wants them.
 
+use std::collections::HashSet;
 use std::io::Write as _;
 
 use owo_colors::OwoColorize;
@@ -19,7 +23,7 @@ use crate::explain;
 /// Renders one live build event. `show_fresh` decides whether untouched crates are listed;
 /// they are always tracked, only their display is optional.
 pub fn print_stream_event(event: &DisplayEvent, show_fresh: bool) {
-    let mut out = std::io::stdout().lock();
+    let mut out = anstream::stdout().lock();
 
     match event {
         DisplayEvent::Fresh { id } => {
@@ -27,17 +31,18 @@ pub fn print_stream_event(event: &DisplayEvent, show_fresh: bool) {
                 let _ = writeln!(out, "{} {}", "Fresh".dimmed(), id.dimmed());
             }
         }
-        DisplayEvent::WorkStarted { kind, id, reason } => {
-            let _ = writeln!(out, "{} {}", kind.verb().green().bold(), id.bold());
-            if let Some(reason) = reason {
-                let _ = writeln!(out, "     {} {}", "reason:".dimmed(), reason.dimmed());
-            }
+        DisplayEvent::WorkStarted(work) => {
+            let _ = writeln!(
+                out,
+                "{} {}",
+                work.kind.verb().green().bold(),
+                work.id.bold()
+            );
+            let reason = work.reason.dimmed();
+            let _ = writeln!(out, "     {} {reason}", "reason:".dimmed());
         }
-        // A late reason lands after other crates have already been announced, so it has to name
-        // the crate it belongs to.
-        DisplayEvent::LateReason { id, reason } => {
-            let label = format!("reason({id}):");
-            let _ = writeln!(out, "     {} {}", label.dimmed(), reason.dimmed());
+        DisplayEvent::Waiting(line) => {
+            let _ = writeln!(out, "{}", line.dimmed());
         }
     }
 }
@@ -52,7 +57,7 @@ pub fn print_summary(exec: &CargoExecution) {
         secs, counts.fresh, counts.dirty, counts.work
     );
 
-    let mut out = std::io::stdout().lock();
+    let mut out = anstream::stdout().lock();
     if exec.status.success() {
         let _ = writeln!(out, "{} {}", "ok".green(), details.dimmed());
     } else {
@@ -62,9 +67,11 @@ pub fn print_summary(exec: &CargoExecution) {
 
 /// Prints every rendered compiler error and reports how many were printed, so callers can tell
 /// a compile failure from a failure cargo itself reported on stderr.
+///
+/// A crate that is compiled twice, such as once more for its tests, repeats its errors.
 pub fn print_errors(messages: &[cargo_metadata::Message]) -> usize {
-    let mut err = std::io::stderr().lock();
-    let mut printed = 0;
+    let mut err = anstream::stderr().lock();
+    let mut printed = HashSet::new();
 
     for msg in messages {
         if let cargo_metadata::Message::CompilerMessage(cm) = msg
@@ -73,13 +80,13 @@ pub fn print_errors(messages: &[cargo_metadata::Message]) -> usize {
                 cargo_metadata::diagnostic::DiagnosticLevel::Error
             )
             && let Some(rendered) = cm.message.rendered.as_deref()
+            && printed.insert(rendered)
         {
-            let _ = writeln!(err, "{rendered}");
-            printed += 1;
+            let _ = write!(err, "{rendered}");
         }
     }
 
-    printed
+    printed.len()
 }
 
 /// How many trailing stderr lines to show when cargo failed without saying `error` anywhere.
@@ -95,48 +102,40 @@ pub fn print_raw_stderr_tail(log: &BuildLog) {
         .position(|line| line.trim_start().starts_with("error"))
         .unwrap_or_else(|| other_stderr.len().saturating_sub(RAW_STDERR_TAIL_LINES));
 
-    let mut err = std::io::stderr().lock();
+    let mut err = anstream::stderr().lock();
     for line in other_stderr.get(start..).unwrap_or_default() {
         let _ = writeln!(err, "{line}");
     }
 }
 
-/// Prints the crate blamed for the rebuild and the cascade that followed from it. Prints nothing
+/// Prints each crate blamed for the rebuild and the cascade that followed from it. Prints nothing
 /// when the build did no work.
 pub fn print_explain(log: &BuildLog) {
-    let Some(analysis) = explain::analyze(log) else {
-        return;
-    };
+    let mut out = anstream::stdout().lock();
+    for culprit in explain::analyze(log) {
+        let _ = writeln!(out, "{} {}", "culprit".green().bold(), culprit.id.bold());
 
-    let mut out = std::io::stdout().lock();
-    let _ = writeln!(
-        out,
-        "{} {}",
-        "culprit".green().bold(),
-        analysis.culprit.bold()
-    );
+        for (idx, entry) in culprit.cascade.iter().enumerate() {
+            let idx_raw = format!("{:>3}", idx + 1);
+            let idx_s = idx_raw.dimmed();
 
-    for (idx, entry) in analysis.cascade.iter().enumerate() {
-        let idx_raw = format!("{:>3}", idx + 1);
-        let idx_s = idx_raw.dimmed();
+            let _ = writeln!(
+                out,
+                "{idx_s} {} {}",
+                entry.work.kind.verb().green().bold(),
+                entry.work.id.bold()
+            );
 
-        let _ = writeln!(
-            out,
-            "{idx_s} {} {}",
-            entry.kind.verb().green().bold(),
-            entry.crate_id.bold()
-        );
+            if let Some(caused_by) = &entry.caused_by {
+                let _ = writeln!(out, "     {} {}", "caused by:".dimmed(), caused_by.dimmed());
+            }
 
-        if let Some(caused_by) = &entry.caused_by {
-            let _ = writeln!(out, "     {} {}", "caused by:".dimmed(), caused_by.dimmed());
-        }
+            let reason = entry.work.reason.dimmed();
+            let _ = writeln!(out, "     {} {reason}", "reason:".dimmed());
 
-        if let Some(reason) = &entry.reason {
-            let _ = writeln!(out, "     {} {}", "reason:".dimmed(), reason.dimmed());
-        }
-
-        for detail in &entry.details {
-            let _ = writeln!(out, "     {} {}", "detail:".dimmed(), detail.dimmed());
+            for detail in &entry.details {
+                let _ = writeln!(out, "     {} {}", "detail:".dimmed(), detail.dimmed());
+            }
         }
     }
 }

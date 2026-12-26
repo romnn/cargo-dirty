@@ -1,6 +1,6 @@
 //! Cargo's fingerprint trace, as enabled by `--deep`.
 //!
-//! Setting `CARGO_LOG=cargo::core::compiler::fingerprint=trace` makes cargo log why each unit's
+//! Tracing the module `compiler::fingerprint` through `CARGO_LOG` makes cargo log why each unit's
 //! fingerprint comparison failed. The output is a best-effort debugging aid rather than a stable
 //! format, so everything here degrades to "no details" instead of failing.
 
@@ -10,7 +10,7 @@ use super::CrateId;
 
 /// Whether a stderr line belongs to the fingerprint trace.
 pub fn is_fingerprint_trace_line(line: &str) -> bool {
-    line.contains("cargo::core::compiler::fingerprint")
+    line.contains("compiler::fingerprint")
 }
 
 /// Strips the log framing (`TRACE <target>:` or `[<target>]`) off a trace line, leaving the
@@ -18,11 +18,11 @@ pub fn is_fingerprint_trace_line(line: &str) -> bool {
 fn payload(line: &str) -> &str {
     let trimmed = line.trim();
 
-    if let Some((_, rest)) = trimmed.split_once("cargo::core::compiler::fingerprint]") {
+    if let Some((_, rest)) = trimmed.split_once("compiler::fingerprint]") {
         return rest.trim();
     }
 
-    if let Some((_, rest)) = trimmed.split_once("cargo::core::compiler::fingerprint:") {
+    if let Some((_, rest)) = trimmed.split_once("compiler::fingerprint:") {
         return rest.trim();
     }
 
@@ -135,12 +135,12 @@ mod tests {
         assert_eq!(a[1], "Caused by: new (x) != old (y)".to_string());
     }
 
-    /// Cargo 1.97 writes `fingerprint dirty for`, puts the package path between the version and
+    /// Cargo since 1.97 writes `fingerprint dirty for`, puts the package path between the version and
     /// the unit description, and labels the detail `dirty:`.
     #[test]
     fn parses_details_from_the_current_cargo_phrasing() {
         let lines = vec![
-            "   0.006s  INFO prepare_target{package_id=leaf v0.1.0 (/w/leaf)}: cargo::core::compiler::fingerprint: fingerprint dirty for leaf v0.1.0 (/w/leaf)/Check { test: false }/TargetInner { .. }".to_string(),
+            "   0.006s  INFO prepare_target{package_id=leaf v0.1.0 (/w/leaf)}: cargo::compiler::fingerprint: fingerprint dirty for leaf v0.1.0 (/w/leaf)/Check { test: false }/TargetInner { .. }".to_string(),
             r#"   0.006s  INFO prepare_target{package_id=leaf v0.1.0 (/w/leaf)}: cargo::core::compiler::fingerprint:     dirty: FsStatusOutdated(StaleItem(ChangedFile { stale: "/w/leaf/src/lib.rs" }))"#.to_string(),
         ];
 
