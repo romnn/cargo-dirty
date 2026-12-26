@@ -1,15 +1,15 @@
-//! The grammar of cargo's `-vv` status lines.
+//! The grammar of cargo's `-v` status lines.
 
 use regex::Regex;
 
 use super::{CrateId, CrateStatus, StatusKind, WorkKind};
 
-/// Every status line cargo emits under `-vv` has the same shape: a verb, a `name vX.Y.Z` unit
+/// Every status line cargo emits under `-v` has the same shape: a verb, a `name vX.Y.Z` unit
 /// id, an optional parenthesised source path, and — for `Dirty` — a trailing reason.
 ///
 /// The path group is lazy on purpose. A greedy one swallows the reason's own parentheses (cargo
 /// appends timestamps to file-change reasons) and leaves the reason unmatched.
-const STATUS_PATTERN: &str = r"^(?P<verb>Fresh|Dirty|Compiling|Checking|Building)\s+(?P<id>\S+\s+v\S+)(?:\s+\(.*?\))?(?::\s+(?P<reason>.*))?$";
+const STATUS_PATTERN: &str = r"^(?P<verb>Fresh|Dirty|Compiling|Checking|Building|Documenting)\s+(?P<id>\S+\s+v\S+)(?:\s+\(.*?\))?(?::\s+(?P<reason>.*))?$";
 
 fn status_regex() -> Option<&'static Regex> {
     static STATUS_RE: std::sync::OnceLock<Result<Regex, regex::Error>> = std::sync::OnceLock::new();
@@ -35,6 +35,7 @@ pub fn parse(line: &str) -> Option<CrateStatus> {
         "Compiling" => StatusKind::Work(WorkKind::Compiling),
         "Checking" => StatusKind::Work(WorkKind::Checking),
         "Building" => StatusKind::Work(WorkKind::Building),
+        "Documenting" => StatusKind::Work(WorkKind::Documenting),
         // The verb alternation admits nothing else.
         _ => return None,
     };
@@ -107,6 +108,13 @@ mod tests {
     fn parses_building() {
         let status = parse("Building quux v0.0.1 (/tmp/quux)").unwrap();
         assert_eq!(status.kind, StatusKind::Work(WorkKind::Building));
+        assert_eq!(status.id, CrateId::new("quux v0.0.1"));
+    }
+
+    #[test]
+    fn parses_documenting() {
+        let status = parse("Documenting quux v0.0.1 (/tmp/quux)").unwrap();
+        assert_eq!(status.kind, StatusKind::Work(WorkKind::Documenting));
         assert_eq!(status.id, CrateId::new("quux v0.0.1"));
     }
 

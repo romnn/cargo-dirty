@@ -3,15 +3,19 @@
 //! Composes the child's arguments, spawns it, and reads both its streams concurrently. Three
 //! threads are involved: one per output stream, plus a printer that owns stdout so live status
 //! lines are not interleaved mid-line with each other.
+//!
+//! Until the build is done, both streams are cargo's and are read line by line. After that they
+//! belong to the program that cargo runs, and are copied through as they are.
 
 use std::ffi::OsString;
-use std::io::{BufRead, BufReader, Read, Write as _};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
 use std::process::{Command, ExitStatus, Stdio};
 use std::sync::mpsc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use anyhow::{Context, anyhow};
+use anstream::ColorChoice;
+use anyhow::{Context, anyhow, bail};
 use cargo_metadata::Message;
 
 use crate::build_log::{BuildLog, DisplayEvent};
@@ -34,35 +38,47 @@ fn print_stream_events(events: mpsc::Receiver<DisplayEvent>, show_fresh: bool) {
     }
 }
 
+/// Copies the bytes of `from` to `to` as they arrive, until either end is closed.
+///
+/// Dropping `from` then closes the pipe, so a program that nobody reads finds out as it would
+/// without cargo-dirty.
+fn forward(mut from: impl BufRead, mut to: impl Write) {
+    loop {
+        let bytes = match from.fill_buf() {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => return,
+        };
+        if bytes.is_empty() || to.write_all(bytes).and_then(|()| to.flush()).is_err() {
+            return;
+        }
+        let count = bytes.len();
+        from.consume(count);
+    }
+}
+
 fn ingest_stderr(
     stderr: impl Read,
     events: &mpsc::Sender<DisplayEvent>,
 ) -> anyhow::Result<BuildLog> {
     let mut log = BuildLog::new();
-    let mut stderr_reader = BufReader::new(stderr);
+    let mut stderr = BufReader::new(stderr);
     let mut line_bytes = Vec::new();
 
-    loop {
+    while !log.is_finished() {
         line_bytes.clear();
         // Bytes, not `read_line`: build scripts and localized toolchains write non-UTF-8, and one
         // such line must not abort the reader — dropping this end of the pipe would kill cargo
         // mid-build with a broken pipe.
-        let bytes_read = stderr_reader
+        let bytes_read = stderr
             .read_until(b'\n', &mut line_bytes)
             .context("failed to read cargo stderr")?;
         if bytes_read == 0 {
-            break;
-        }
-
-        if line_bytes.last() == Some(&b'\n') {
-            line_bytes.pop();
-            if line_bytes.last() == Some(&b'\r') {
-                line_bytes.pop();
-            }
+            return Ok(log);
         }
 
         let line = String::from_utf8_lossy(&line_bytes);
-        for event in log.ingest_line(&line) {
+        if let Some(event) = log.ingest_line(line.trim_end_matches(['\r', '\n'])) {
             // A failed send means the printer is gone and nothing displays events anymore.
             // Keep reading regardless: the record must stay complete for the final report, and
             // cargo must never see this end of its stderr pipe close mid-build.
@@ -70,6 +86,7 @@ fn ingest_stderr(
         }
     }
 
+    forward(stderr, std::io::stderr());
     Ok(log)
 }
 
@@ -80,12 +97,12 @@ fn ingest_stderr(
 /// stdout pipe and kill the user's build just because our own output has no consumer left.
 fn ingest_stdout(stdout: impl Read) -> Vec<Message> {
     let mut messages = Vec::new();
-    let reader = BufReader::new(stdout);
+    let mut stdout = BufReader::new(stdout);
 
-    for message in cargo_metadata::Message::parse_stream(reader) {
+    for message in Message::parse_stream(&mut stdout) {
         match message {
-            // Anything the built program itself writes reaches us as a text line. Forwarding it
-            // immediately is what keeps `cargo dirty run` and `cargo dirty test` usable.
+            Ok(Message::BuildFinished(_)) => break,
+            // Such as the output of `--help`.
             Ok(Message::TextLine(text)) => {
                 let _ = writeln!(std::io::stdout().lock(), "{text}");
             }
@@ -101,6 +118,7 @@ fn ingest_stdout(stdout: impl Read) -> Vec<Message> {
         }
     }
 
+    forward(stdout, std::io::stdout());
     messages
 }
 
@@ -110,48 +128,78 @@ fn join_worker<T>(worker: JoinHandle<T>, description: &str) -> anyhow::Result<T>
         .map_err(|_| anyhow!("{description} thread panicked"))
 }
 
-/// Splits user arguments at the first literal `--` into the cargo-side arguments and the
-/// arguments meant for the built binary. `None` means the separator was absent, which is
-/// distinct from a separator with nothing after it.
-fn split_at_separator(args: &[OsString]) -> (&[OsString], Option<&[OsString]>) {
-    let Some(idx) = args.iter().position(|a| a == "--") else {
-        return (args, None);
-    };
-
-    (args.get(..idx).unwrap_or_default(), args.get(idx + 1..))
+/// Splits user arguments at the first literal `--` into the cargo-side arguments and the rest,
+/// which begins with the `--` and is meant for the built binary.
+fn split_at_separator(args: &[OsString]) -> (&[OsString], &[OsString]) {
+    let separator = args.iter().position(|arg| arg == "--");
+    args.split_at(separator.unwrap_or(args.len()))
 }
 
-/// Every count this tool reports is derived from cargo's `-vv` status lines, and cargo refuses
-/// to run with both `-vv` and `--quiet`, so the flag is a dead end rather than a degraded mode.
+/// Removes the option `name` from `args` and returns its value, as in `--color always` and
+/// `--color=always`.
+fn take_option(args: &mut Vec<OsString>, name: &str) -> Option<OsString> {
+    let attached = format!("{name}=");
+    let index = args
+        .iter()
+        .position(|arg| arg == name || arg.to_string_lossy().starts_with(&attached))?;
+    let option = args.remove(index);
+    match option.to_string_lossy().strip_prefix(&attached) {
+        Some(value) => Some(value.into()),
+        None => (index < args.len()).then(|| args.remove(index)),
+    }
+}
+
+/// Every count this tool reports is derived from cargo's `-v` status lines, and cargo refuses
+/// to run with both `-v` and `--quiet`, so the flag is a dead end rather than a degraded mode.
 fn has_quiet_flag(args: &[OsString]) -> bool {
     args.iter().any(|a| a == "--quiet" || a == "-q")
 }
 
+/// How cargo is run, and how cargo-dirty reports it.
+#[derive(Debug)]
+pub struct Invocation {
+    pub cargo_args: Vec<OsString>,
+    /// Whether to color what cargo-dirty prints, which is what the user's `--color` is about.
+    pub color: ColorChoice,
+}
+
 /// Builds the child's argument list: the user's own arguments plus the flags this tool needs to
-/// see staleness (`-vv`), parse status lines free of ANSI codes (`--color=never`), read
+/// see staleness (`-v`), parse status lines free of ANSI codes (`--color=never`), read
 /// diagnostics (`--message-format=json`), and — under `--linear` — keep the stream ordered
 /// (`--jobs=1`).
 ///
-/// A flag is only injected when the user did not already set it, so their choice always wins.
+/// They go directly after the subcommand.
+/// Before it, cargo would keep them from an external subcommand such as `clippy`, and after the
+/// user's arguments, `cargo run` could hand them to the program.
 ///
 /// # Errors
 ///
-/// Returns an error when no cargo subcommand was given.
-pub fn compose_cargo_args(args: &Args) -> anyhow::Result<Vec<OsString>> {
+/// Returns an error when no cargo subcommand was given, or when cargo has no such color choice.
+pub fn invocation(args: &Args) -> anyhow::Result<Invocation> {
     let subcommand = args
         .cargo_cmd()
         .context("cargo-dirty requires a cargo command")?;
     // Everything after `--` belongs to the user's binary, so it must neither be scanned for
     // flags we would otherwise skip injecting, nor receive our injected flags.
     let (cargo_side, passthrough) = split_at_separator(args.cargo_args());
+    if has_quiet_flag(cargo_side) {
+        eprintln!(
+            "warning: cargo-dirty needs cargo's verbose output; cargo rejects --quiet alongside the -v it injects"
+        );
+    }
+    let mut cargo_side = cargo_side.to_vec();
 
-    let mut cargo_args: Vec<OsString> = Vec::new();
+    let mut cargo_args = vec![subcommand.clone()];
+    // `cargo miri` has subcommands of its own, which come before any flag.
+    if subcommand == "miri" && !cargo_side.is_empty() {
+        cargo_args.push(cargo_side.remove(0));
+    }
 
-    let user_has_verbose = cargo_side
+    let has_verbose = cargo_side
         .iter()
         .any(|a| a == "--verbose" || a.to_string_lossy().starts_with("-v"));
-    if !user_has_verbose {
-        cargo_args.push(OsString::from("-vv"));
+    if !has_verbose {
+        cargo_args.push(OsString::from("-v"));
     }
 
     // Cargo's status lines are parsed as plain text, so they must not carry ANSI codes.
@@ -160,24 +208,27 @@ pub fn compose_cargo_args(args: &Args) -> anyhow::Result<Vec<OsString>> {
     // input of that crate.
     // Setting the variable would therefore rebuild such crates, and this tool would report
     // rebuilds it caused itself.
-    let has_color = cargo_side.iter().any(|a| {
-        let s = a.to_string_lossy();
-        s == "--color" || s.starts_with("--color=")
-    });
-    if !has_color {
-        cargo_args.push(OsString::from("--color=never"));
-    }
+    cargo_args.push(OsString::from("--color=never"));
+    let color = match take_option(&mut cargo_side, "--color") {
+        None => ColorChoice::Auto,
+        Some(choice) if choice == "auto" => ColorChoice::Auto,
+        Some(choice) if choice == "always" => ColorChoice::Always,
+        Some(choice) if choice == "never" => ColorChoice::Never,
+        Some(choice) => bail!(
+            "argument for --color must be auto, always, or never, but found `{}`",
+            choice.display()
+        ),
+    };
 
-    cargo_args.push(subcommand.clone());
-    cargo_args.extend(cargo_side.iter().cloned());
-
-    let has_message_format = cargo_side.iter().any(|a| {
-        let s = a.to_string_lossy();
-        s == "--message-format" || s.starts_with("--message-format=")
+    // Errors are read from the messages, so a format for people only decides how they look.
+    let mut message_format = OsString::from("--message-format=");
+    message_format.push(match take_option(&mut cargo_side, "--message-format") {
+        None => "json".into(),
+        Some(format) if format == "human" => "json".into(),
+        Some(format) if format == "short" => "json-diagnostic-short".into(),
+        Some(format) => format,
     });
-    if !has_message_format {
-        cargo_args.push(OsString::from("--message-format=json"));
-    }
+    cargo_args.push(message_format);
 
     if args.linear {
         let has_jobs = cargo_side.iter().any(|a| {
@@ -189,12 +240,9 @@ pub fn compose_cargo_args(args: &Args) -> anyhow::Result<Vec<OsString>> {
         }
     }
 
-    if let Some(passthrough) = passthrough {
-        cargo_args.push(OsString::from("--"));
-        cargo_args.extend(passthrough.iter().cloned());
-    }
-
-    Ok(cargo_args)
+    cargo_args.extend(cargo_side);
+    cargo_args.extend_from_slice(passthrough);
+    Ok(Invocation { cargo_args, color })
 }
 
 /// Runs cargo to completion, printing live status as it goes.
@@ -206,21 +254,14 @@ pub fn compose_cargo_args(args: &Args) -> anyhow::Result<Vec<OsString>> {
 ///
 /// Returns an error when cargo cannot be spawned or waited on, when its stderr cannot be read,
 /// or when one of the reader threads panics.
-pub fn run_cargo(args: &Args) -> anyhow::Result<CargoExecution> {
-    let (cargo_side, _) = split_at_separator(args.cargo_args());
-    if has_quiet_flag(cargo_side) {
-        eprintln!(
-            "warning: cargo-dirty needs cargo's verbose output; cargo rejects --quiet alongside the -vv it injects"
-        );
-    }
-
+pub fn run_cargo(args: &Args, cargo_args: &[OsString]) -> anyhow::Result<CargoExecution> {
     let started_at = Instant::now();
     let mut cmd = Command::new(
         args.cargo_path
             .as_deref()
             .unwrap_or_else(|| "cargo".as_ref()),
     );
-    cmd.args(compose_cargo_args(args)?);
+    cmd.args(cargo_args);
 
     let (tx, rx) = mpsc::channel::<DisplayEvent>();
     let show_fresh = args.show_fresh;
@@ -230,7 +271,11 @@ pub fn run_cargo(args: &Args) -> anyhow::Result<CargoExecution> {
         // Cargo's logging has no command-line switch, so this has to be an environment variable.
         // Rustc inherits it with the rest of cargo's environment, so under `--deep` a crate that
         // reads `CARGO_LOG` at compile time is rebuilt.
-        cmd.env("CARGO_LOG", "cargo::core::compiler::fingerprint=trace");
+        // Cargo moved the module between 1.97 and 1.100.
+        cmd.env(
+            "CARGO_LOG",
+            "cargo::compiler::fingerprint=trace,cargo::core::compiler::fingerprint=trace",
+        );
     }
 
     cmd.stdout(Stdio::piped());
@@ -278,215 +323,135 @@ pub fn run_cargo(args: &Args) -> anyhow::Result<CargoExecution> {
 mod tests {
     use super::*;
     use crate::cli::CargoSubcommand;
+    use pretty_assertions::assert_eq;
 
-    fn mk_args(cmd: &str, cargo_args: &[&str]) -> Args {
+    fn mk_args(command: &str) -> Args {
         Args {
             show_fresh: false,
             deep: false,
             explain: false,
             linear: false,
             cargo_path: None,
-            cargo: CargoSubcommand::Cargo(
-                std::iter::once(cmd)
-                    .chain(cargo_args.iter().copied())
-                    .map(OsString::from)
-                    .collect(),
-            ),
+            cargo: CargoSubcommand::Cargo(command.split(' ').map(OsString::from).collect()),
         }
     }
 
-    fn composed_args(args: &Args) -> anyhow::Result<Vec<String>> {
-        Ok(compose_cargo_args(args)?
-            .into_iter()
-            .map(|s| s.to_string_lossy().to_string())
-            .collect())
+    /// Returns the command line that cargo gets for `command`.
+    fn composed(command: &str) -> anyhow::Result<String> {
+        joined(&mk_args(command))
+    }
+
+    fn joined(args: &Args) -> anyhow::Result<String> {
+        let cargo_args = invocation(args)?.cargo_args;
+        Ok(cargo_args.join(" ".as_ref()).to_string_lossy().into_owned())
     }
 
     #[test]
-    fn injects_vv_when_no_user_verbose() -> anyhow::Result<()> {
-        let args = mk_args("build", &[]);
-        let out = composed_args(&args)?;
-        assert!(out.contains(&"-vv".to_string()));
+    fn injected_flags_follow_the_subcommand() -> anyhow::Result<()> {
+        assert_eq!(
+            composed("check --workspace")?,
+            "check -v --color=never --message-format=json --workspace"
+        );
+        assert_eq!(
+            composed("run input.txt -- --marker")?,
+            "run -v --color=never --message-format=json input.txt -- --marker"
+        );
+        assert_eq!(
+            composed("miri test --lib")?,
+            "miri test -v --color=never --message-format=json --lib"
+        );
         Ok(())
     }
 
     #[test]
-    fn does_not_inject_vv_when_user_verbose() -> anyhow::Result<()> {
-        let args = mk_args("build", &["-v"]);
-        let out = composed_args(&args)?;
-        assert!(!out.contains(&"-vv".to_string()));
+    fn verbosity_of_the_user_wins() -> anyhow::Result<()> {
+        assert_eq!(
+            composed("build -vv")?,
+            "build --color=never --message-format=json -vv"
+        );
         Ok(())
     }
 
     #[test]
-    fn injects_message_format_json_when_missing() -> anyhow::Result<()> {
-        let args = mk_args("build", &[]);
-        let out = composed_args(&args)?;
-        assert!(out.contains(&"--message-format=json".to_string()));
+    fn a_format_for_people_decides_how_errors_are_rendered() -> anyhow::Result<()> {
+        assert_eq!(
+            composed("check --message-format short --lib")?,
+            "check -v --color=never --message-format=json-diagnostic-short --lib"
+        );
+        assert_eq!(
+            composed("check --message-format=human")?,
+            "check -v --color=never --message-format=json"
+        );
+        assert_eq!(
+            composed("check --message-format=json-render-diagnostics")?,
+            "check -v --color=never --message-format=json-render-diagnostics"
+        );
         Ok(())
     }
 
     #[test]
-    fn does_not_override_existing_message_format() -> anyhow::Result<()> {
-        let args = mk_args("build", &["--message-format", "json-render-diagnostics"]);
-        let out = composed_args(&args)?;
-        assert!(!out.contains(&"--message-format=json".to_string()));
-        Ok(())
-    }
-
-    #[test]
-    fn injects_jobs_1_for_linear_when_missing() -> anyhow::Result<()> {
-        let mut args = mk_args("build", &[]);
-        args.linear = true;
-        let out = composed_args(&args)?;
-        assert!(out.contains(&"--jobs=1".to_string()));
-        Ok(())
-    }
-
-    #[test]
-    fn does_not_inject_jobs_when_user_specified_jobs() -> anyhow::Result<()> {
-        let mut args = mk_args("build", &["-j4"]);
-        args.linear = true;
-        let out = composed_args(&args)?;
-        assert!(!out.contains(&"--jobs=1".to_string()));
-        Ok(())
-    }
-
-    #[test]
-    fn injects_color_never_before_the_subcommand() -> anyhow::Result<()> {
-        let args = mk_args("build", &[]);
-        let out = composed_args(&args)?;
-
-        let color = out
-            .iter()
-            .position(|a| a == "--color=never")
-            .context("composed args lost the injected color choice")?;
-        let subcommand = out
-            .iter()
-            .position(|a| a == "build")
-            .context("composed args lost the cargo subcommand")?;
-
-        assert!(color < subcommand);
-        Ok(())
-    }
-
-    #[test]
-    fn does_not_inject_color_when_user_specified_color() -> anyhow::Result<()> {
-        let user_colors: [&[&str]; 2] = [&["--color", "always"], &["--color=always"]];
-        for user_color in user_colors {
-            let args = mk_args("build", user_color);
-            let out = composed_args(&args)?;
-            assert!(
-                !out.contains(&"--color=never".to_string()),
-                "composed args were: {out:?}"
+    fn color_is_about_the_output_of_cargo_dirty() -> anyhow::Result<()> {
+        for (command, color) in [
+            ("check", ColorChoice::Auto),
+            ("check --color always", ColorChoice::Always),
+            ("check --color=never", ColorChoice::Never),
+        ] {
+            let invocation = invocation(&mk_args(command))?;
+            assert_eq!(invocation.color, color);
+            assert_eq!(
+                composed(command)?,
+                "check -v --color=never --message-format=json"
             );
         }
+        assert!(invocation(&mk_args("check --color=blue")).is_err());
         Ok(())
     }
 
     #[test]
-    fn injected_flags_go_before_double_dash() -> anyhow::Result<()> {
-        let args = mk_args("run", &["--", "--marker"]);
-        let out = composed_args(&args)?;
-
-        let separator = out
-            .iter()
-            .position(|a| a == "--")
-            .context("composed args lost the `--` separator")?;
-        let message_format = out
-            .iter()
-            .position(|a| a == "--message-format=json")
-            .context("composed args lost the injected message format")?;
-
-        assert!(message_format < separator);
-        assert_eq!(out.last().map(String::as_str), Some("--marker"));
+    fn linear_limits_the_jobs_unless_the_user_did() -> anyhow::Result<()> {
+        for (command, expected) in [
+            (
+                "build",
+                "build -v --color=never --message-format=json --jobs=1",
+            ),
+            (
+                "build -j4",
+                "build -v --color=never --message-format=json -j4",
+            ),
+        ] {
+            let mut args = mk_args(command);
+            args.linear = true;
+            assert_eq!(joined(&args)?, expected);
+        }
         Ok(())
     }
 
+    /// What follows `--` belongs to the program, whatever it looks like.
     #[test]
-    fn verbose_after_double_dash_does_not_suppress_vv() -> anyhow::Result<()> {
-        let args = mk_args("run", &["--", "-v"]);
-        let out = composed_args(&args)?;
-        assert!(out.contains(&"-vv".to_string()));
-        Ok(())
-    }
-
-    #[test]
-    fn jobs_after_double_dash_does_not_suppress_linear() -> anyhow::Result<()> {
-        let mut args = mk_args("run", &["--", "-j4"]);
+    fn arguments_of_the_program_are_not_read() -> anyhow::Result<()> {
+        let mut args = mk_args("run -- -v -q -j4 --color=always --message-format=short");
         args.linear = true;
-        let out = composed_args(&args)?;
-
-        let separator = out
-            .iter()
-            .position(|a| a == "--")
-            .context("composed args lost the `--` separator")?;
-        let jobs = out
-            .iter()
-            .position(|a| a == "--jobs=1")
-            .context("composed args lost the injected job limit")?;
-
-        assert!(jobs < separator);
+        assert_eq!(
+            joined(&args)?,
+            "run -v --color=never --message-format=json --jobs=1 -- -v -q -j4 --color=always --message-format=short"
+        );
+        assert!(!has_quiet_flag(split_at_separator(args.cargo_args()).0));
+        assert!(has_quiet_flag(mk_args("check -q").cargo_args()));
         Ok(())
-    }
-
-    #[test]
-    fn color_after_double_dash_does_not_suppress_color_never() -> anyhow::Result<()> {
-        let args = mk_args("run", &["--", "--color=always"]);
-        let out = composed_args(&args)?;
-
-        let separator = out
-            .iter()
-            .position(|a| a == "--")
-            .context("composed args lost the `--` separator")?;
-        let color = out
-            .iter()
-            .position(|a| a == "--color=never")
-            .context("composed args lost the injected color choice")?;
-
-        assert!(color < separator);
-        Ok(())
-    }
-
-    #[test]
-    fn omits_the_separator_when_the_user_did_not_pass_one() -> anyhow::Result<()> {
-        let args = mk_args("check", &["--workspace"]);
-        let out = composed_args(&args)?;
-        assert!(!out.contains(&"--".to_string()));
-        Ok(())
-    }
-
-    #[test]
-    fn forwards_command_and_args() -> anyhow::Result<()> {
-        let args = mk_args("check", &["--workspace"]);
-        let out = composed_args(&args)?;
-        assert!(out.iter().any(|a| a == "check"));
-        assert!(out.iter().any(|a| a == "--workspace"));
-        Ok(())
-    }
-
-    #[test]
-    fn detects_quiet_only_on_the_cargo_side() {
-        let quiet = mk_args("check", &["-q"]);
-        let (cargo_side, _) = split_at_separator(quiet.cargo_args());
-        assert!(has_quiet_flag(cargo_side));
-
-        let passthrough_quiet = mk_args("run", &["--", "-q"]);
-        let (cargo_side, _) = split_at_separator(passthrough_quiet.cargo_args());
-        assert!(!has_quiet_flag(cargo_side));
     }
 
     #[test]
     fn rejects_a_missing_cargo_command() {
-        let args = Args {
-            show_fresh: false,
-            deep: false,
-            explain: false,
-            linear: false,
-            cargo_path: None,
-            cargo: CargoSubcommand::Cargo(Vec::new()),
-        };
+        let mut args = mk_args("check");
+        args.cargo = CargoSubcommand::Cargo(Vec::new());
+        assert!(invocation(&args).is_err());
+    }
 
-        assert!(compose_cargo_args(&args).is_err());
+    #[test]
+    fn forward_copies_bytes_that_are_no_text() {
+        let bytes = b"Name: \xff\r\n\x1b[1m";
+        let mut copied = Vec::new();
+        forward(bytes.as_slice(), &mut copied);
+        assert_eq!(copied, bytes);
     }
 }

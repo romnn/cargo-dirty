@@ -23,7 +23,7 @@ A `cargo` subcommand that runs a user-provided Cargo command and prints a *minim
 
 By default it does **not** forward Cargo's own output (no `Fresh ...` spam, no build script warnings). Instead, it:
 
-- Streams *only* crates that actually did work (compile/check/build)
+- Streams *only* crates that actually did work (compile/check/build/document), and why
 - Prints a final summary line (time + counts)
 
 ## Install
@@ -67,7 +67,7 @@ Show fresh crates too:
 cargo dirty --show-fresh check --workspace --all-targets
 ```
 
-Explain *why* the rebuild happened — the root change that started the cascade, plus every crate
+Explain *why* the rebuild happened — each change that started a cascade, plus every crate
 downstream of it and the reason each was invalidated:
 
 ```bash
@@ -99,7 +99,7 @@ cargo dirty --version
 | Flag | Effect |
 |------|--------|
 | `--show-fresh` | Also list crates Cargo considered fresh |
-| `--explain` | Print the culprit crate and the rebuild cascade it caused |
+| `--explain` | Print each culprit crate and the rebuild cascade it caused |
 | `--deep` | Collect Cargo's fingerprint trace; enriches `--explain` with `detail:` lines |
 | `--linear` | Add `--jobs=1` so work is streamed in a deterministic order |
 | `--cargo-path <PATH>` | Cargo binary to run |
@@ -111,20 +111,22 @@ after a `--` separator, which reach the built binary untouched.
 ## Notes
 
 - On success, output is intentionally terse.
-- On failure, compiler **errors** are printed (from Cargo JSON messages); if Cargo failed
-  without producing any, Cargo's own stderr is shown instead.
-- Invalidation reasons are best-effort from Cargo `-vv` status lines (e.g. `Dirty ...: ...`).
+- When a build fails, compiler **errors** are printed (from Cargo JSON messages); if Cargo failed
+  without producing any, Cargo's own stderr is shown instead. `--message-format=short` prints one
+  line per error.
+- Invalidation reasons are best-effort from Cargo `-v` status lines (e.g. `Dirty ...: ...`).
+- `--color`, `NO_COLOR` and whether the output is a terminal decide about colors.
 
 ## Limitations
 
-- Reasons and counts come entirely from Cargo's `-vv` output. They are best-effort: Cargo may
+- Reasons and counts come entirely from Cargo's `-v` output. They are best-effort: Cargo may
   declare a crate dirty that then does no separately reported work, so `dirty` and `work` counts
   need not agree.
-- `--quiet` / `-q` cannot be used. cargo-dirty injects `-vv`, and Cargo refuses to run with both;
+- `--quiet` / `-q` cannot be used. cargo-dirty injects `-v`, and Cargo refuses to run with both;
   cargo-dirty warns before Cargo rejects the invocation.
-- Output of `cargo dirty run` and `cargo dirty test` is forwarded as-is, interleaved line-wise
-  with cargo-dirty's own status lines.
-- `--explain` names a *likely* root cause inferred from reason text. With two versions of the
+- Once the build is done, both streams of `cargo dirty run` and `cargo dirty test` are forwarded
+  as-is, with the lines that Cargo itself prints there.
+- `--explain` names *likely* root causes inferred from reason text. With two versions of the
   same crate in one build it declines to guess rather than risk misattribution.
 - `--deep` `detail:` lines are Cargo's internal fingerprint diagnostics reproduced verbatim.
   Their wording is not a stable interface and changes between Cargo releases; when a release

@@ -7,7 +7,7 @@
 pub mod fingerprint;
 mod status;
 
-/// A cargo build-unit identifier as it appears in `-vv` status lines, e.g. `serde v1.0.200`.
+/// A cargo build-unit identifier as it appears in `-v` status lines, e.g. `serde v1.0.200`.
 ///
 /// The field is private because an id is only meaningful when it came from a parsed cargo line;
 /// nothing else in the pipeline is allowed to invent one.
@@ -40,6 +40,7 @@ pub enum WorkKind {
     Compiling,
     Checking,
     Building,
+    Documenting,
 }
 
 impl WorkKind {
@@ -49,6 +50,7 @@ impl WorkKind {
             Self::Compiling => "Compiling",
             Self::Checking => "Checking",
             Self::Building => "Building",
+            Self::Documenting => "Documenting",
         }
     }
 }
@@ -68,7 +70,7 @@ pub enum StatusKind {
     Work(WorkKind),
 }
 
-/// One `-vv` status line: which unit, and what cargo said about it.
+/// One `-v` status line: which unit, and what cargo said about it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CrateStatus {
     pub id: CrateId,
@@ -80,8 +82,15 @@ pub struct CrateStatus {
 pub enum StderrLine {
     Status(CrateStatus),
     FingerprintTrace(String),
+    /// What cargo waits for before it can build, such as `Blocking waiting for file lock …`.
+    Waiting(String),
+    /// The build is done, and what follows is not about it.
+    Finished,
     Other(String),
 }
+
+/// The words that begin a [`StderrLine::Waiting`].
+const WAITING_VERBS: [&str; 3] = ["Blocking ", "Updating ", "Downloading "];
 
 /// Classifies one raw stderr line.
 pub fn classify(line: &str) -> StderrLine {
@@ -93,6 +102,14 @@ pub fn classify(line: &str) -> StderrLine {
 
     if fingerprint::is_fingerprint_trace_line(trimmed) {
         return StderrLine::FingerprintTrace(trimmed.to_owned());
+    }
+
+    if WAITING_VERBS.iter().any(|verb| trimmed.starts_with(verb)) {
+        return StderrLine::Waiting(trimmed.to_owned());
+    }
+
+    if trimmed.starts_with("Finished ") {
+        return StderrLine::Finished;
     }
 
     // Unrecognised lines keep their original indentation: they are reproduced verbatim when a
@@ -127,22 +144,27 @@ mod tests {
     #[test]
     fn trims_indentation_from_fingerprint_trace_lines() {
         assert_eq!(
-            classify("  TRACE cargo::core::compiler::fingerprint: err: changed"),
+            classify("  TRACE cargo::compiler::fingerprint: err: changed"),
             StderrLine::FingerprintTrace(
-                "TRACE cargo::core::compiler::fingerprint: err: changed".to_string()
+                "TRACE cargo::compiler::fingerprint: err: changed".to_string()
             )
         );
     }
 
     #[test]
-    fn classifies_run_and_finish_lines_as_other() {
+    fn classifies_what_is_not_about_one_crate() {
         assert!(matches!(
             classify("     Running `rustc --crate-name foo`"),
             StderrLine::Other(_)
         ));
-        assert!(matches!(
+        assert_eq!(
             classify("    Finished `dev` profile [unoptimized] target(s) in 0.10s"),
-            StderrLine::Other(_)
-        ));
+            StderrLine::Finished
+        );
+        let waiting = "Blocking waiting for file lock on artifact directory";
+        assert_eq!(
+            classify(&format!("    {waiting}")),
+            StderrLine::Waiting(waiting.to_string())
+        );
     }
 }
