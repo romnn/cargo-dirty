@@ -1,24 +1,20 @@
 //! Runs the user's cargo command under instrumentation.
 //!
-//! Composes the child's arguments, spawns it, and reads both its streams concurrently. Three
-//! threads are involved: one per output stream, plus a printer that owns stdout so live status
-//! lines are not interleaved mid-line with each other.
-//!
-//! Until the build is done, both streams are cargo's and are read line by line. After that they
-//! belong to the program that cargo runs, and are copied through as they are.
+//! Composes the child's arguments, spawns it, and reads both its streams at once.
+//! Until the build is done, they are cargo's and are read line by line.
+//! After that they belong to the program that cargo runs, and are copied through as they are.
 
-use std::ffi::OsString;
-use std::io::{BufRead, BufReader, ErrorKind, Read, Write};
+use std::ffi::{OsStr, OsString};
+use std::io::{BufRead, BufReader, ErrorKind, Write};
 use std::process::{Command, ExitStatus, Stdio};
-use std::sync::mpsc;
-use std::thread::{self, JoinHandle};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use anstream::ColorChoice;
 use anyhow::{Context, anyhow, bail};
 use cargo_metadata::Message;
 
-use crate::build_log::{BuildLog, DisplayEvent};
+use crate::build_log::BuildLog;
 use crate::cli::Args;
 use crate::report;
 
@@ -30,12 +26,6 @@ pub struct CargoExecution {
     pub log: BuildLog,
     /// Cargo's JSON messages, as collected by the stdout reader.
     pub messages: Vec<Message>,
-}
-
-fn print_stream_events(events: mpsc::Receiver<DisplayEvent>, show_fresh: bool) {
-    for event in events {
-        report::print_stream_event(&event, show_fresh);
-    }
 }
 
 /// Copies the bytes of `from` to `to` as they arrive, until either end is closed.
@@ -57,12 +47,13 @@ fn forward(mut from: impl BufRead, mut to: impl Write) {
     }
 }
 
-fn ingest_stderr(
-    stderr: impl Read,
-    events: &mpsc::Sender<DisplayEvent>,
-) -> anyhow::Result<BuildLog> {
+/// Reads cargo's status lines and prints the work they report, until the build is done.
+///
+/// # Errors
+///
+/// Returns an error when the stream cannot be read.
+fn read_build_status(stderr: &mut impl BufRead, show_fresh: bool) -> anyhow::Result<BuildLog> {
     let mut log = BuildLog::new();
-    let mut stderr = BufReader::new(stderr);
     let mut line_bytes = Vec::new();
 
     while !log.is_finished() {
@@ -74,32 +65,27 @@ fn ingest_stderr(
             .read_until(b'\n', &mut line_bytes)
             .context("failed to read cargo stderr")?;
         if bytes_read == 0 {
-            return Ok(log);
+            break;
         }
 
         let line = String::from_utf8_lossy(&line_bytes);
         if let Some(event) = log.ingest_line(line.trim_end_matches(['\r', '\n'])) {
-            // A failed send means the printer is gone and nothing displays events anymore.
-            // Keep reading regardless: the record must stay complete for the final report, and
-            // cargo must never see this end of its stderr pipe close mid-build.
-            let _ = events.send(event);
+            report::print_stream_event(&event, show_fresh);
         }
     }
 
-    forward(stderr, std::io::stderr());
     Ok(log)
 }
 
-/// Reads cargo's JSON message stream. Unreadable lines are reported and skipped rather than
-/// failing the run, so this cannot fail.
+/// Reads cargo's JSON messages until the build is done. Unreadable lines are reported and skipped
+/// rather than failing the run, so this cannot fail.
 ///
 /// Writes ignore failure: this runs while cargo does, and panicking here would drop cargo's
 /// stdout pipe and kill the user's build just because our own output has no consumer left.
-fn ingest_stdout(stdout: impl Read) -> Vec<Message> {
+fn read_build_messages(stdout: &mut impl BufRead) -> Vec<Message> {
     let mut messages = Vec::new();
-    let mut stdout = BufReader::new(stdout);
 
-    for message in Message::parse_stream(&mut stdout) {
+    for message in Message::parse_stream(stdout) {
         match message {
             Ok(Message::BuildFinished(_)) => break,
             // Such as the output of `--help`.
@@ -118,21 +104,57 @@ fn ingest_stdout(stdout: impl Read) -> Vec<Message> {
         }
     }
 
-    forward(stdout, std::io::stdout());
     messages
 }
 
-fn join_worker<T>(worker: JoinHandle<T>, description: &str) -> anyhow::Result<T> {
-    worker
-        .join()
-        .map_err(|_| anyhow!("{description} thread panicked"))
+/// The options of `cargo run` whose value can be the next argument.
+const RUN_OPTIONS_WITH_VALUE: [&str; 16] = [
+    "-p",
+    "--package",
+    "--bin",
+    "--example",
+    "-F",
+    "--features",
+    "-j",
+    "--jobs",
+    "--profile",
+    "--target",
+    "--target-dir",
+    "-m",
+    "--manifest-path",
+    "--message-format",
+    "--color",
+    "--config",
+];
+
+/// The commands that a command such as `cargo miri` or `cargo hack` runs, and which come before any
+/// flag.
+const WRAPPED_COMMANDS: [&str; 8] = [
+    "bench", "build", "check", "clippy", "doc", "nextest", "run", "test",
+];
+
+fn is_run(command: &OsStr) -> bool {
+    command == "run" || command == "r"
 }
 
-/// Splits user arguments at the first literal `--` into the cargo-side arguments and the rest,
-/// which begins with the `--` and is meant for the built binary.
-fn split_at_separator(args: &[OsString]) -> (&[OsString], &[OsString]) {
-    let separator = args.iter().position(|arg| arg == "--");
-    args.split_at(separator.unwrap_or(args.len()))
+/// Splits the arguments of the cargo command `command` into those for cargo and those for the
+/// built program, which begin with the first `--`.
+///
+/// For `cargo run`, they also begin with the first argument that is not about an option.
+fn split_program_args<'a>(
+    command: &OsStr,
+    args: &'a [OsString],
+) -> (&'a [OsString], &'a [OsString]) {
+    let mut index = 0;
+    while let Some(arg) = args.get(index) {
+        let is_option = arg.as_encoded_bytes().starts_with(b"-");
+        if arg == "--" || (is_run(command) && !is_option) {
+            break;
+        }
+        let has_value = is_run(command) && RUN_OPTIONS_WITH_VALUE.iter().any(|name| arg == name);
+        index += if has_value { 2 } else { 1 };
+    }
+    args.split_at(index.min(args.len()))
 }
 
 /// Removes the option `name` from `args` and returns its value, as in `--color always` and
@@ -168,32 +190,37 @@ pub struct Invocation {
 /// diagnostics (`--message-format=json`), and — under `--linear` — keep the stream ordered
 /// (`--jobs=1`).
 ///
-/// They go directly after the subcommand.
-/// Before it, cargo would keep them from an external subcommand such as `clippy`, and after the
-/// user's arguments, `cargo run` could hand them to the program.
+/// They go directly after the command.
+/// Before it, cargo would keep them from an external one such as `clippy`, and after the user's
+/// arguments, `cargo run` could hand them to the program.
 ///
 /// # Errors
 ///
-/// Returns an error when no cargo subcommand was given, or when cargo has no such color choice.
+/// Returns an error when no cargo command was given, or when cargo has no such color choice.
 pub fn invocation(args: &Args) -> anyhow::Result<Invocation> {
-    let subcommand = args
+    let command = args
         .cargo_cmd()
         .context("cargo-dirty requires a cargo command")?;
-    // Everything after `--` belongs to the user's binary, so it must neither be scanned for
-    // flags we would otherwise skip injecting, nor receive our injected flags.
-    let (cargo_side, passthrough) = split_at_separator(args.cargo_args());
+    let mut rest = args.cargo_args();
+    let mut cargo_args = vec![command.clone()];
+    // The arguments of `cargo run` are those of a program, whatever they are called.
+    if !is_run(command)
+        && let Some((wrapped, others)) = rest.split_first()
+        && WRAPPED_COMMANDS.iter().any(|name| wrapped == name)
+    {
+        cargo_args.push(wrapped.clone());
+        rest = others;
+    }
+
+    // What the program gets must neither be scanned for flags we would otherwise skip injecting,
+    // nor receive our injected flags.
+    let (cargo_side, passthrough) = split_program_args(cargo_args.last().unwrap_or(command), rest);
     if has_quiet_flag(cargo_side) {
         eprintln!(
             "warning: cargo-dirty needs cargo's verbose output; cargo rejects --quiet alongside the -v it injects"
         );
     }
     let mut cargo_side = cargo_side.to_vec();
-
-    let mut cargo_args = vec![subcommand.clone()];
-    // `cargo miri` has subcommands of its own, which come before any flag.
-    if subcommand == "miri" && !cargo_side.is_empty() {
-        cargo_args.push(cargo_side.remove(0));
-    }
 
     let has_verbose = cargo_side
         .iter()
@@ -224,8 +251,8 @@ pub fn invocation(args: &Args) -> anyhow::Result<Invocation> {
     let mut message_format = OsString::from("--message-format=");
     message_format.push(match take_option(&mut cargo_side, "--message-format") {
         None => "json".into(),
-        Some(format) if format == "human" => "json".into(),
-        Some(format) if format == "short" => "json-diagnostic-short".into(),
+        Some(format) if format.eq_ignore_ascii_case("human") => "json".into(),
+        Some(format) if format.eq_ignore_ascii_case("short") => "json-diagnostic-short".into(),
         Some(format) => format,
     });
     cargo_args.push(message_format);
@@ -253,7 +280,7 @@ pub fn invocation(args: &Args) -> anyhow::Result<Invocation> {
 /// # Errors
 ///
 /// Returns an error when cargo cannot be spawned or waited on, when its stderr cannot be read,
-/// or when one of the reader threads panics.
+/// or when the thread that reads it panics.
 pub fn run_cargo(args: &Args, cargo_args: &[OsString]) -> anyhow::Result<CargoExecution> {
     let started_at = Instant::now();
     let mut cmd = Command::new(
@@ -262,10 +289,6 @@ pub fn run_cargo(args: &Args, cargo_args: &[OsString]) -> anyhow::Result<CargoEx
             .unwrap_or_else(|| "cargo".as_ref()),
     );
     cmd.args(cargo_args);
-
-    let (tx, rx) = mpsc::channel::<DisplayEvent>();
-    let show_fresh = args.show_fresh;
-    let printer = thread::spawn(move || print_stream_events(rx, show_fresh));
 
     if args.deep {
         // Cargo's logging has no command-line switch, so this has to be an environment variable.
@@ -283,37 +306,36 @@ pub fn run_cargo(args: &Args, cargo_args: &[OsString]) -> anyhow::Result<CargoEx
 
     let mut child = cmd.spawn().context("failed to spawn cargo")?;
 
-    let stdout = child
-        .stdout
-        .take()
-        .context("failed to capture cargo stdout")?;
-    let stderr = child
-        .stderr
-        .take()
-        .context("failed to capture cargo stderr")?;
+    let mut stdout = BufReader::new(
+        child
+            .stdout
+            .take()
+            .context("failed to capture cargo stdout")?,
+    );
+    let mut stderr = BufReader::new(
+        child
+            .stderr
+            .take()
+            .context("failed to capture cargo stderr")?,
+    );
 
-    // Each reader owns its half of the record outright: the threads touch disjoint data, so
-    // there is nothing to share and no lock to poison. The stderr reader owns the only sender,
-    // so the printer stops once that reader is done.
-    let stderr_thread = thread::spawn(move || ingest_stderr(stderr, &tx));
-    let stdout_thread = thread::spawn(move || ingest_stdout(stdout));
+    let show_fresh = args.show_fresh;
+    let (messages, log) = thread::scope(|scope| {
+        let log = scope.spawn(|| read_build_status(&mut stderr, show_fresh));
+        (read_build_messages(&mut stdout), log.join())
+    });
+    let log = log.map_err(|_| anyhow!("cargo stderr reader thread panicked"))??;
+
+    // Only now, so that nothing of the build is printed after what the program prints.
+    thread::scope(|scope| {
+        scope.spawn(|| forward(stderr, std::io::stderr()));
+        forward(stdout, std::io::stdout());
+    });
 
     let status = child.wait().context("failed to wait for cargo")?;
-    let duration = started_at.elapsed();
-
-    // Every worker is joined before any failure is propagated, so an error in one never leaves
-    // another thread unjoined.
-    let stderr_result = join_worker(stderr_thread, "cargo stderr reader");
-    let stdout_result = join_worker(stdout_thread, "cargo stdout reader");
-    let printer_result = join_worker(printer, "cargo progress printer");
-
-    let log = stderr_result??;
-    let messages = stdout_result?;
-    printer_result?;
-
     Ok(CargoExecution {
         status,
-        duration,
+        duration: started_at.elapsed(),
         log,
         messages,
     })
@@ -356,9 +378,14 @@ mod tests {
             composed("run input.txt -- --marker")?,
             "run -v --color=never --message-format=json input.txt -- --marker"
         );
+        // A command inside another one, but not the name of a test or an argument of a program.
         assert_eq!(
             composed("miri test --lib")?,
             "miri test -v --color=never --message-format=json --lib"
+        );
+        assert_eq!(
+            composed("run build --lib")?,
+            "run -v --color=never --message-format=json build --lib"
         );
         Ok(())
     }
@@ -426,17 +453,26 @@ mod tests {
         Ok(())
     }
 
-    /// What follows `--` belongs to the program, whatever it looks like.
+    /// What follows `--` belongs to the program, whatever it looks like, and after `cargo run` also
+    /// what follows the first argument without a dash.
     #[test]
     fn arguments_of_the_program_are_not_read() -> anyhow::Result<()> {
-        let mut args = mk_args("run -- -v -q -j4 --color=always --message-format=short");
-        args.linear = true;
+        let program_args = "-v -q -j4 --color=always --message-format=short";
+        for cargo_side in ["--bin app --", "--bin app sync", "-p app -r sync"] {
+            let mut args = mk_args(&format!("run {cargo_side} {program_args}"));
+            args.linear = true;
+            assert_eq!(
+                joined(&args)?,
+                format!(
+                    "run -v --color=never --message-format=json --jobs=1 {cargo_side} {program_args}"
+                )
+            );
+        }
+        // Other commands read options after the name of a test.
         assert_eq!(
-            joined(&args)?,
-            "run -v --color=never --message-format=json --jobs=1 -- -v -q -j4 --color=always --message-format=short"
+            composed("test some_name --color=always")?,
+            "test -v --color=never --message-format=json some_name"
         );
-        assert!(!has_quiet_flag(split_at_separator(args.cargo_args()).0));
-        assert!(has_quiet_flag(mk_args("check -q").cargo_args()));
         Ok(())
     }
 

@@ -46,9 +46,9 @@ pub fn analyze(log: &BuildLog) -> Vec<Culprit> {
                 _ => None,
             })
             .filter(|id| **id != work.id);
-        let known = culprit_of
-            .get(&work.id)
-            .or_else(|| culprit_of.get(caused_by?))
+        let known = caused_by
+            .and_then(|id| culprit_of.get(id))
+            .or_else(|| culprit_of.get(&work.id))
             .copied();
         let index = known.unwrap_or(culprits.len());
         if known.is_none() {
@@ -173,6 +173,26 @@ mod tests {
         assert_eq!(
             analysis,
             vec![culprit("a v0.1.0", &["a v0.1.0", "a v0.1.0"])]
+        );
+    }
+
+    /// The build script of `app` changed, and so did a library that only its docs show.
+    #[test]
+    fn each_work_follows_from_its_own_cause() {
+        let analysis = analyzed(&[
+            "Dirty app v0.1.0 (/w/app): the file `app/build.rs` has changed",
+            "Compiling app v0.1.0 (/w/app)",
+            "Dirty lib v0.1.0 (/w/lib): the file `lib/src/lib.rs` has changed",
+            "Checking lib v0.1.0 (/w/lib)",
+            "Dirty app v0.1.0 (/w/app): the dependency `lib` was rebuilt",
+            "Documenting app v0.1.0 (/w/app)",
+        ]);
+        assert_eq!(
+            analysis,
+            vec![
+                culprit("app v0.1.0", &["app v0.1.0"]),
+                culprit("lib v0.1.0", &["lib v0.1.0", "app v0.1.0 < lib v0.1.0"]),
+            ]
         );
     }
 

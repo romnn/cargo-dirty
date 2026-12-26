@@ -119,6 +119,7 @@ after a `--` separator, which reach the built binary untouched.
 
 ## Limitations
 
+- Only the first build of a command is reported, so of `cargo dirty install one two` that of `one`.
 - Reasons and counts come entirely from Cargo's `-v` output. They are best-effort: Cargo may
   declare a crate dirty that then does no separately reported work, so `dirty` and `work` counts
   need not agree.

@@ -108,7 +108,7 @@ pub fn classify(line: &str) -> StderrLine {
         return StderrLine::Waiting(trimmed.to_owned());
     }
 
-    if trimmed.starts_with("Finished ") {
+    if trimmed.starts_with("Finished ") && trimmed.contains(" target(s) in ") {
         return StderrLine::Finished;
     }
 

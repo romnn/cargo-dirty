@@ -496,7 +496,8 @@ fn the_program_owns_its_streams() -> anyhow::Result<()> {
     let stderr = stderr_of(&output);
     assert_eq!(output.status.code(), Some(3));
     assert!(rest.contains("failed in"), "stdout was: {rest}");
-    assert!(stderr.ends_with("bye Ada"), "stderr was: {stderr}");
+    // On Windows, cargo waits for the program and has the last word.
+    assert!(stderr.contains("bye Ada"), "stderr was: {stderr}");
     assert_eq!(
         stderr.matches("error: this is a log line").count(),
         1,
