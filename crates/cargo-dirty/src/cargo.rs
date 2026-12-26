@@ -108,7 +108,7 @@ fn read_build_messages(stdout: &mut impl BufRead) -> Vec<Message> {
 }
 
 /// The options of `cargo run` whose value can be the next argument.
-const RUN_OPTIONS_WITH_VALUE: [&str; 16] = [
+const RUN_OPTIONS_WITH_VALUE: [&str; 19] = [
     "-p",
     "--package",
     "--bin",
@@ -125,13 +125,14 @@ const RUN_OPTIONS_WITH_VALUE: [&str; 16] = [
     "--message-format",
     "--color",
     "--config",
+    "--artifact-dir",
+    "--lockfile-path",
+    "-Z",
 ];
 
 /// The commands that a command such as `cargo miri` or `cargo hack` runs, and which come before any
 /// flag.
-const WRAPPED_COMMANDS: [&str; 8] = [
-    "bench", "build", "check", "clippy", "doc", "nextest", "run", "test",
-];
+const WRAPPED_COMMANDS: [&str; 7] = ["bench", "build", "check", "clippy", "doc", "run", "test"];
 
 fn is_run(command: &OsStr) -> bool {
     command == "run" || command == "r"
@@ -458,7 +459,7 @@ mod tests {
     #[test]
     fn arguments_of_the_program_are_not_read() -> anyhow::Result<()> {
         let program_args = "-v -q -j4 --color=always --message-format=short";
-        for cargo_side in ["--bin app --", "--bin app sync", "-p app -r sync"] {
+        for cargo_side in ["--bin app --", "--bin app sync", "-Z script -r sync"] {
             let mut args = mk_args(&format!("run {cargo_side} {program_args}"));
             args.linear = true;
             assert_eq!(
